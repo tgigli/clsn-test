@@ -2,136 +2,108 @@
 
 ## Overview
 
-This repository contains the proposed Terraform architecture for the senior DevOps technical test. The target is a secure AWS environment with three network tiers:
+This repository contains a Terraform-based solution for the senior DevOps technical test. The scope from the PDF is infrastructure only, so the implementation focuses on secure network segmentation, state management, modular Terraform structure, API exposure controls, and deployment-ready Lambda infrastructure rather than application code.
 
-- `public`: NAT Gateway only
-- `private`: Lambda with controlled internet egress through NAT
-- `isolated`: Lambda with no internet egress, private API access only, and S3 access through VPC endpoints
+The target environment is a secure three-tier AWS setup:
 
-The main goal is to demonstrate strong security boundaries, clear Terraform structure, and pragmatic AWS design choices for a system that handles both public API traffic and sensitive internal processing.
+- `public`: public subnets used only for NAT Gateway egress
+- `private`: private subnets with controlled outbound access through NAT
+- `isolated`: isolated subnets with no default route to NAT Gateway or Internet Gateway
+
+## Current Status
+
+The current stack is implemented as local Terraform modules and validated successfully with `terraform validate`.
+
+The current model includes two Lambda functions defined in [lambda-definitions.auto.tfvars](/home/tgigli/ghorg/tgigli/clsn-test/lambda-definitions.auto.tfvars):
+
+- `private_processor`
+- `isolated_processor`
+
+These functions are created with initial bootstrap code so the APIs, IAM, VPC placement, logging, and permissions model can exist now, while leaving the real application artifact for a later GitHub Actions deployment workflow. Terraform is configured to ignore Lambda code drift so future application deployments can update function code without Terraform forcing the bootstrap artifact back on the next apply.
 
 ## Architecture Summary
 
-Planned request flow:
+Target request flow from the exercise:
 
-1. Client calls a public API Gateway endpoint.
-2. The public API invokes a Lambda function running in private subnets.
-3. The private Lambda calls a private API Gateway endpoint restricted to the VPC.
-4. The private API invokes an isolated Lambda function in isolated subnets.
-5. The isolated Lambda stores processed sensitive data in an encrypted S3 bucket.
-6. The isolated Lambda returns only non-sensitive output to the private Lambda, which responds to the client.
+1. Client request to the public API Gateway
+2. Public API Gateway to a private-tier Lambda
+3. Private-tier Lambda to an isolated-tier Lambda through a private API Gateway
+4. Isolated-tier Lambda stores processed sensitive data in S3
+5. Isolated-tier Lambda returns a non-sensitive result to the private tier
+6. Private tier returns a response to the client
 
-Core AWS components:
+Current infrastructure status relative to that flow:
 
-- VPC with public, private, and isolated subnets across multiple AZs
-- NAT Gateway in public subnet
-- Public API Gateway for client traffic
-- Private API Gateway for internal-only invocation
-- Two Lambda functions with dedicated least-privilege IAM roles
-- S3 bucket with SSE-KMS and blocked public access
-- VPC endpoints for S3, CloudWatch Logs, STS, and other required services
-- AWS WAF associated with the public API entrypoint
-- CloudWatch logging, metrics, and basic alarms
+- the public API exists and integrates with the `private_processor` Lambda
+- the private API exists and integrates with the `isolated_processor` Lambda
+- the network, storage, IAM, logging, and security foundations are in place
+- the real business logic is intentionally deferred to a future application deployment step
 
-## Technical Choices
+## Terraform Structure
 
-### Terraform approach
+The repository is organized around local modules:
 
-The preference for this implementation is:
+- `modules/network`
+- `modules/storage`
+- `modules/lambdas`
+- `modules/apis`
+- `modules/security`
 
-1. Use official or AWS-verified Terraform modules where they are mature and appropriate.
-2. Use official HashiCorp providers with explicit version constraints.
-3. Use native `aws_*` resources directly for security-sensitive components when a solid official module is not available or when direct resource control is clearer.
+Root composition is handled through:
 
-This is intentional. For VPC, a verified AWS module exists and is a good fit. For Lambda and API Gateway, the most common modules are community modules rather than AWS-verified modules, so the preferred implementation is to manage those components directly with the AWS provider to keep security controls explicit.
+- [main.tf](/home/tgigli/ghorg/tgigli/clsn-test/main.tf)
+- [variables.tf](/home/tgigli/ghorg/tgigli/clsn-test/variables.tf)
+- [locals.tf](/home/tgigli/ghorg/tgigli/clsn-test/locals.tf)
+- [outputs.tf](/home/tgigli/ghorg/tgigli/clsn-test/outputs.tf)
+- [lambda-definitions.auto.tfvars](/home/tgigli/ghorg/tgigli/clsn-test/lambda-definitions.auto.tfvars)
 
-### Preferred module and provider versions
+## Provider and Module Versions
 
 Versions verified on **2026-03-30**:
 
 - Terraform provider `hashicorp/aws`: `6.38.0`
 - Terraform provider `hashicorp/archive`: `2.7.1`
 - Terraform provider `hashicorp/random`: `3.8.1`
-- Preferred AWS-verified VPC module: `aws-ia/vpc/aws` `4.7.3`
+- VPC module in use: `terraform-aws-modules/vpc/aws` `6.6.0`
 
-Additional registry findings used for design decisions:
+## Security Controls Implemented
 
-- Popular Lambda module found: `terraform-aws-modules/lambda/aws` `8.7.0`
-- Popular API Gateway v2 module found: `terraform-aws-modules/apigateway-v2/aws` `6.1.0`
+Current controls include:
 
-These two are widely used, but not AWS-verified. For this exercise, the preferred implementation is:
-
-- VPC: use `aws-ia/vpc/aws`
-- Lambda: prefer direct `aws_lambda_*`, `aws_iam_*`, and packaging resources
-- API Gateway: prefer direct `aws_apigatewayv2_*` resources for the public API and `aws_api_gateway_rest_api` or private API Gateway resources as needed for strict access control
-
-## Security Design
-
-Key controls intended for the solution:
-
-- Isolated subnets with no route to NAT Gateway or Internet Gateway
-- Private API restricted by resource policy and VPC endpoint conditions
-- Least-privilege IAM roles for each Lambda
-- KMS encryption for S3 objects and logs where applicable
-- S3 bucket public access block enabled
-- Security groups scoped to required east-west traffic only
-- VPC endpoints used instead of public internet access for AWS service communication
-- WAF rules on the public API layer
-- CloudWatch logs with retention policy and audit visibility
-
-## Suggested Repository Structure
-
-```text
-.
-├── README.md
-├── versions.tf
-├── providers.tf
-├── backend.tf
-├── variables.tf
-├── outputs.tf
-├── main.tf
-├── modules/
-│   ├── network/
-│   ├── public_api/
-│   ├── private_api/
-│   ├── lambda_private/
-│   ├── lambda_isolated/
-│   ├── storage/
-│   ├── security/
-│   └── observability/
-└── envs/
-    └── dev/
-```
+- isolated subnets with no default internet egress
+- NAT Gateway egress for the private tier, with one NAT Gateway per AZ for better resilience
+- private API Gateway configured as `PRIVATE`
+- private API restricted by `aws:SourceVpce`
+- private API method authorization set to `AWS_IAM`
+- VPC endpoints for `execute-api`, `logs`, `sts`, and `s3`
+- S3 bucket encryption enabled
+- S3 public access block enabled
+- S3 bucket policy denying insecure transport
+- WAF attached to the public API
+- CloudWatch access logs for public and private APIs
+- IAM roles and VPC access permissions for Lambda functions
 
 ## State Management
 
-Recommended backend:
+Terraform remote state is configured through:
 
-- S3 backend for Terraform state
-- DynamoDB state locking if using the classic lock model, or the current AWS-supported locking approach appropriate to the selected backend strategy
-- Separate state per environment
-- Remote state encryption enabled
+- [backend.tf](/home/tgigli/ghorg/tgigli/clsn-test/backend.tf)
+- [backend.hcl](/home/tgigli/ghorg/tgigli/clsn-test/backend.hcl)
 
-## What Would Be Implemented
+The backend uses:
 
-If fully implemented, the Terraform code would include:
-
-- Version-pinned providers and module constraints
-- Reusable modules with clear inputs and outputs
-- Multi-AZ subnet layout
-- Route tables separating public, private, and isolated traffic patterns
-- Lambda deployment package handling
-- Public API integration with the private Lambda
-- Private API integration with the isolated Lambda
-- S3 bucket policy scoped to the isolated Lambda role and VPC endpoint usage
-- WAF Web ACL with baseline managed rules
-- Logging and basic operational alarms
+- S3 remote state
+- encrypted state storage
+- AWS CLI profile `tgwe`
 
 ## Trade-offs
 
-- Using direct AWS resources for Lambda and API Gateway increases resource count but gives tighter security control and clearer reviewability.
-- Using the AWS-verified VPC module reduces boilerplate while still keeping the most critical network topology explicit.
-- A fully production-ready implementation would also include CI validation, policy-as-code checks, and automated security testing, but those are outside the scope of this exercise.
+- Real Lambda business logic is not part of this implementation because the exercise explicitly scopes the work to infrastructure.
+- Bootstrap Lambda code is used instead of temporary mock API integrations so the routing, IAM, logging, and API-to-Lambda permissions model can already be validated.
+- Lambda code is expected to be updated later by an application deployment workflow, while Terraform keeps ownership of the infrastructure configuration around those functions.
+- NAT Gateways are configured per AZ for stronger availability, with the explicit trade-off of higher cost than a single shared NAT Gateway design.
+- The public API stage is currently set to `v1`, which is a simple way to expose an initial API version; in a larger platform, stage names could instead represent environments while API versioning moves into the route path.
+- The VPC uses a mature community module, while the rest of the architecture remains explicit and modular inside the repository.
 
 ## How AI Assisted
 
@@ -139,19 +111,26 @@ AI was used as an engineering assistant for:
 
 - translating and summarizing the test document
 - checking current Terraform provider and module versions
-- helping structure the repository and README
-- validating design trade-offs between official modules and direct provider resources
+- helping structure the repository and module boundaries
+- validating trade-offs around NAT, private API controls, Lambda rollout strategy, and encryption hardening
 
-All final technical choices should still be reviewed manually, especially for network isolation, IAM scope, and private API access controls.
+Final design choices still require human review, especially around future Lambda rollout strategy, private API authorization boundaries, and production deployment workflow design.
 
 ## Improvements With More Time
 
 Given more time, the next steps would be:
 
-- implement the Terraform modules and environment composition
-- add `terraform fmt`, `terraform validate`, linting, and security scanning
-- add pre-commit hooks and CI workflows
-- define CloudWatch alarms and dashboards in more detail
-- add KMS key policies and tighter endpoint policies
-- add example invocation tests and integration validation
-- document operational runbooks and failure modes
+- introduce a GitHub Actions workflow to update Lambda code independently from infrastructure changes
+- tighten the private API further with VPC endpoint policies
+- expand observability with alarms and dashboards
+- add CI validation, linting, and security scanning
+- add integration tests for the complete request flow
+- document operational runbooks and failure scenarios
+
+Additional hardening note:
+
+- If the public API were intended for a controlled set of corporate or B2B consumers instead of general internet clients, mutual TLS (mTLS) on a custom API Gateway domain would be a strong additional control to authenticate client systems by certificate.
+- Depending on company security policy, the S3 bucket could be moved from SSE-S3 to SSE-KMS with a customer-managed KMS key for tighter key governance and audit controls.
+- Depending on company security policy, CloudWatch log groups could also be encrypted with a customer-managed KMS key instead of relying on the default service-managed approach.
+- As an additional defense-in-depth measure, the isolated-tier Lambda security group egress could be restricted further to only the destinations and ports strictly required for VPC endpoints and approved service access.
+- The current WAF configuration is intentionally minimal and based on a standard AWS managed rule group; future hardening could add rate limiting, IP allow/deny controls, geo restrictions, bot protection, and route-specific custom inspection rules.
