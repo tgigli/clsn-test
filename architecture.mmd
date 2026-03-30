@@ -1,0 +1,50 @@
+flowchart TD
+    client[Client]
+    waf[AWS WAF]
+    public_api[Public API Gateway<br/>HTTP API]
+
+    subgraph aws[AWS Account / us-east-1]
+        subgraph vpc[VPC 10.42.0.0/16]
+            igw[Internet Gateway]
+
+            subgraph public_tier[Public Tier]
+                nat[NAT Gateway]
+            end
+
+            subgraph private_tier[Private Tier]
+                private_lambda[Lambda: private_processor]
+                interface_vpce[Interface VPC Endpoints<br/>execute-api, logs, sts]
+            end
+
+            subgraph isolated_tier[Isolated Tier]
+                private_api[Private API Gateway<br/>REST API, PRIVATE]
+                isolated_lambda[Lambda: isolated_processor]
+                s3_vpce[Gateway VPC Endpoint<br/>S3]
+            end
+
+            s3[(S3 Bucket<br/>encrypted, versioned)]
+            logs[CloudWatch Logs]
+        end
+    end
+
+    client -->|HTTPS request| waf -->|inspect and forward| public_api
+    public_api -->|invoke route target| private_lambda
+    private_lambda -->|HTTPS call to private API| interface_vpce
+    interface_vpce -->|private access to execute-api| private_api
+    private_api -->|invoke internal handler| isolated_lambda
+    isolated_lambda -->|write processed data via private route| s3_vpce
+    s3_vpce -->|private S3 access| s3
+    isolated_lambda -->|return non-sensitive response| private_api
+    private_api -->|HTTPS response| interface_vpce
+    interface_vpce -->|return to caller| private_lambda
+    private_lambda -->|return response| public_api
+    public_api -->|HTTPS response| client
+
+    private_lambda -. send logs .-> interface_vpce
+    isolated_lambda -. send logs .-> interface_vpce
+    public_api -. access logs .-> logs
+    private_api -. access logs .-> logs
+    interface_vpce -. private service access .-> logs
+
+    public_tier -->|public subnet route| igw
+    private_tier -. egress via NAT .-> nat

@@ -1,2 +1,6 @@
 instructions.md
 instructions.pdf
+README.pt-BR.md
+.terraform
+tfplan
+.lambda-*.zip
